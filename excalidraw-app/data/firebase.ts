@@ -91,6 +91,13 @@ type StoredScene = {
   ciphertext: string;
 };
 
+// Reuse the last confirmed server snapshot. The revision check on PUT
+// detects edits from another client before any data can be overwritten.
+const confirmedScenes = new WeakMap<
+  Socket,
+  { roomId: string; scene: StoredScene }
+>();
+
 const toBase64 = (bytes: Uint8Array) => {
   let binary = "";
   const chunk = 0x8000;
@@ -208,7 +215,9 @@ export const saveToFirebase = async (
 
   // optimistic write: re-read and reconcile if someone saved in between
   for (let attempt = 0; attempt < 4; attempt++) {
-    const prevStoredScene = await fetchStoredScene(roomId);
+    const cached = attempt === 0 ? confirmedScenes.get(socket) : undefined;
+    const prevStoredScene =
+      cached?.roomId === roomId ? cached.scene : await fetchStoredScene(roomId);
     let toStore = elements;
     if (prevStoredScene) {
       const prevStoredElements = getSyncableElements(
@@ -244,6 +253,13 @@ export const saveToFirebase = async (
       throw new Error(`storage: ${response.status}`);
     }
 
+    const confirmation = await response.json();
+    if (Number.isSafeInteger(confirmation.rev)) {
+      confirmedScenes.set(socket, {
+        roomId,
+        scene: { ...storedScene, rev: confirmation.rev },
+      });
+    }
     const storedElements = getSyncableElements(
       restoreElements(await decryptStoredScene(storedScene, roomKey), null),
     );
@@ -269,6 +285,7 @@ export const loadFromFirebase = async (
   );
 
   if (socket) {
+    confirmedScenes.set(socket, { roomId, scene: storedScene });
     FirebaseSceneVersionCache.set(socket, elements);
   }
 
