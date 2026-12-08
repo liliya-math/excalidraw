@@ -14,13 +14,13 @@ import type {
 import { WS_EVENTS, FILE_UPLOAD_TIMEOUT, WS_SUBTYPES } from "../app_constants";
 import { isSyncableElement } from "../data";
 
-import type {
-  SocketUpdateData,
-  SocketUpdateDataSource,
-  SyncableExcalidrawElement,
-} from "../data";
+import type { SocketUpdateData, SocketUpdateDataSource } from "../data";
 import type { TCollabClass } from "./Collab";
 import type { Socket } from "socket.io-client";
+
+// Leave room for encryption and Socket.IO's base64 encoding on polling.
+const SCENE_PACKET_BYTES = 700_000;
+const encoder = new TextEncoder();
 
 class Portal {
   collab: TCollabClass;
@@ -28,6 +28,7 @@ class Portal {
   socketInitialized: boolean = false; // we don't want the socket to emit any updates until it is fully initialized
   roomId: string | null = null;
   roomKey: string | null = null;
+  private resendOnJoin = false;
   broadcastedElementVersions: Map<string, number> = new Map();
 
   constructor(collab: TCollabClass) {
@@ -53,8 +54,21 @@ class Portal {
         /* syncAll */ true,
       );
     });
+    this.socket.on("disconnect", () => {
+      this.resendOnJoin = true;
+      this.broadcastedElementVersions.clear();
+    });
     this.socket.on("room-user-change", (clients: SocketId[]) => {
       this.collab.setCollaborators(clients);
+      if (this.resendOnJoin && this.socketInitialized) {
+        this.resendOnJoin = false;
+        this.collab.queueSaveToFirebase();
+        void this.broadcastScene(
+          WS_SUBTYPES.UPDATE,
+          this.collab.getSceneElementsIncludingDeleted(),
+          true,
+        );
+      }
     });
 
     return socket;
@@ -70,6 +84,7 @@ class Portal {
     this.roomId = null;
     this.roomKey = null;
     this.socketInitialized = false;
+    this.resendOnJoin = false;
     this.broadcastedElementVersions = new Map();
   }
 
@@ -87,18 +102,58 @@ class Portal {
     volatile: boolean = false,
     roomId?: string,
   ) {
-    if (this.isOpen()) {
-      const json = JSON.stringify(data);
-      const encoded = new TextEncoder().encode(json);
-      const { encryptedBuffer, iv } = await encryptData(this.roomKey!, encoded);
+    return this.broadcastEncoded(
+      encoder.encode(JSON.stringify(data)),
+      volatile,
+      roomId,
+    );
+  }
 
-      this.socket?.emit(
-        volatile ? WS_EVENTS.SERVER_VOLATILE : WS_EVENTS.SERVER,
-        roomId ?? this.roomId,
-        encryptedBuffer,
-        iv,
-      );
+  private async broadcastEncoded(
+    encoded: Uint8Array<ArrayBuffer>,
+    volatile = false,
+    targetRoom?: string,
+    scenePacket = false,
+  ) {
+    const { socket, roomId, roomKey } = this;
+    if (!this.socketInitialized || !socket?.connected || !roomId || !roomKey) {
+      return false;
     }
+
+    const socketId = socket.id;
+    const { encryptedBuffer, iv } = await encryptData(roomKey, encoded);
+    // Keep two large scenes out of the same polling POST. Engine.IO's
+    // estimate rounds base64 overhead down and can pack an oversized POST.
+    const engine = socket.io.engine;
+    while (
+      scenePacket &&
+      socket.connected &&
+      socket.id === socketId &&
+      engine.transport.name === "polling" &&
+      !engine.transport.writable
+    ) {
+      await new Promise<void>((resolve) => {
+        const resume = () => {
+          engine.off("drain", resume);
+          engine.off("close", resume);
+          engine.off("upgrade", resume);
+          resolve();
+        };
+        engine.once("drain", resume);
+        engine.once("close", resume);
+        engine.once("upgrade", resume);
+      });
+    }
+    if (this.socket !== socket || !socket.connected || socket.id !== socketId) {
+      return false;
+    }
+    (volatile ? socket.volatile : socket).emit(
+      volatile ? WS_EVENTS.SERVER_VOLATILE : WS_EVENTS.SERVER,
+      targetRoom ?? roomId,
+      encryptedBuffer,
+      iv,
+    );
+    return true;
   }
 
   queueFileUpload = throttle(async () => {
@@ -148,38 +203,67 @@ class Portal {
       throw new Error("syncAll must be true when sending SCENE.INIT");
     }
 
-    // sync out only the elements we think we need to to save bandwidth.
-    // periodically we'll resync the whole thing to make sure no one diverges
-    // due to a dropped message (server goes down etc).
-    const syncableElements = elements.reduce((acc, element) => {
-      if (
-        (syncAll ||
-          !this.broadcastedElementVersions.has(element.id) ||
-          element.version > this.broadcastedElementVersions.get(element.id)!) &&
-        isSyncableElement(element)
-      ) {
-        acc.push(element);
-      }
-      return acc;
-    }, [] as SyncableExcalidrawElement[]);
-
-    const data: SocketUpdateDataSource[typeof updateType] = {
-      type: updateType,
-      payload: {
-        elements: syncableElements,
-      },
-    };
-
-    for (const syncableElement of syncableElements) {
-      this.broadcastedElementVersions.set(
-        syncableElement.id,
-        syncableElement.version,
-      );
+    const socket = this.socket;
+    const socketId = socket?.id;
+    if (!this.socketInitialized || !socket?.connected) {
+      return;
     }
-
     this.queueFileUpload();
 
-    await this._broadcastSocketData(data as SocketUpdateData);
+    const prefix = (type: WS_SUBTYPES.INIT | WS_SUBTYPES.UPDATE) =>
+      `{"type":"${type}","payload":{"elements":[`;
+    const suffix = "]}}";
+    let type = updateType;
+    let parts: string[] = [];
+    let sentVersions: [string, number][] = [];
+    let bytes = prefix(type).length + suffix.length;
+
+    const send = async () => {
+      const packet = encoder.encode(prefix(type) + parts.join(",") + suffix);
+      if (
+        this.socket !== socket ||
+        socket.id !== socketId ||
+        !(await this.broadcastEncoded(packet, false, undefined, true))
+      ) {
+        return false;
+      }
+      for (const [id, version] of sentVersions) {
+        const previous = this.broadcastedElementVersions.get(id) ?? 0;
+        this.broadcastedElementVersions.set(id, Math.max(previous, version));
+      }
+      type = WS_SUBTYPES.UPDATE;
+      parts = [];
+      sentVersions = [];
+      bytes = prefix(type).length + suffix.length;
+      return true;
+    };
+
+    for (const element of elements) {
+      if (
+        !isSyncableElement(element) ||
+        (!syncAll &&
+          element.version <=
+            (this.broadcastedElementVersions.get(element.id) ?? -1))
+      ) {
+        continue;
+      }
+      const json = JSON.stringify(element);
+      const size = encoder.encode(json).byteLength + 1;
+      if (size + prefix(type).length + suffix.length > SCENE_PACKET_BYTES) {
+        // An individual oversized object is still saved by HTTP with the scene.
+        continue;
+      }
+      if (bytes + size > SCENE_PACKET_BYTES && !(await send())) {
+        return;
+      }
+      parts.push(json);
+      sentVersions.push([element.id, element.version]);
+      bytes += size;
+    }
+
+    if (parts.length || type === WS_SUBTYPES.INIT) {
+      await send();
+    }
   };
 
   broadcastIdleChange = (userState: UserIdleState) => {

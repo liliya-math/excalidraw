@@ -95,7 +95,11 @@ type StoredScene = {
 // detects edits from another client before any data can be overwritten.
 const confirmedScenes = new WeakMap<
   Socket,
-  { roomId: string; scene: StoredScene }
+  {
+    roomId: string;
+    scene: StoredScene;
+    elements: readonly SyncableExcalidrawElement[];
+  }
 >();
 
 const toBase64 = (bytes: Uint8Array) => {
@@ -215,17 +219,19 @@ export const saveToFirebase = async (
 
   // optimistic write: re-read and reconcile if someone saved in between
   for (let attempt = 0; attempt < 4; attempt++) {
-    const cached = attempt === 0 ? confirmedScenes.get(socket) : undefined;
-    const prevStoredScene =
-      cached?.roomId === roomId ? cached.scene : await fetchStoredScene(roomId);
+    const confirmed = attempt === 0 ? confirmedScenes.get(socket) : undefined;
+    const cached = confirmed?.roomId === roomId ? confirmed : undefined;
+    const prevStoredScene = cached?.scene ?? (await fetchStoredScene(roomId));
     let toStore = elements;
     if (prevStoredScene) {
-      const prevStoredElements = getSyncableElements(
-        restoreElements(
-          await decryptStoredScene(prevStoredScene, roomKey),
-          null,
-        ),
-      );
+      const prevStoredElements =
+        cached?.elements.map((element) => ({ ...element })) ??
+        getSyncableElements(
+          restoreElements(
+            await decryptStoredScene(prevStoredScene, roomKey),
+            null,
+          ),
+        );
       toStore = getSyncableElements(
         reconcileElements(
           elements,
@@ -258,13 +264,17 @@ export const saveToFirebase = async (
       confirmedScenes.set(socket, {
         roomId,
         scene: { ...storedScene, rev: confirmation.rev },
+        elements: toStore.map((element) => ({ ...element })),
       });
     }
-    const storedElements = getSyncableElements(
-      restoreElements(await decryptStoredScene(storedScene, roomKey), null),
-    );
-    FirebaseSceneVersionCache.set(socket, storedElements);
-    return toBrandedType<RemoteExcalidrawElement[]>(storedElements);
+    FirebaseSceneVersionCache.set(socket, toStore);
+    return {
+      remoteElements:
+        toStore.length === elements.length &&
+        toStore.every((element, index) => element === elements[index])
+          ? null
+          : toBrandedType<readonly RemoteExcalidrawElement[]>(toStore),
+    };
   }
   throw new Error("storage: too many concurrent saves");
 };
@@ -285,7 +295,11 @@ export const loadFromFirebase = async (
   );
 
   if (socket) {
-    confirmedScenes.set(socket, { roomId, scene: storedScene });
+    confirmedScenes.set(socket, {
+      roomId,
+      scene: storedScene,
+      elements: elements.map((element) => ({ ...element })),
+    });
     FirebaseSceneVersionCache.set(socket, elements);
   }
 
