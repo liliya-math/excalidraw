@@ -1,4 +1,4 @@
-import { get, set, createStore } from "idb-keyval";
+import { get, set, update, createStore } from "idb-keyval";
 import { newElementWith } from "@excalidraw/element";
 import {
   encryptData,
@@ -357,6 +357,7 @@ export type Snapshot = {
   id: string;
   name: string;
   created: number;
+  serializedLength?: number;
   elements: readonly ExcalidrawElement[];
   files: BinaryFiles;
 };
@@ -378,25 +379,44 @@ export const takeSnapshot = async (
   const files = Object.fromEntries(
     Object.entries(api.getFiles()).filter(([id]) => ids.has(id as never)),
   );
-  const snapshot: Snapshot = JSON.parse(
-    JSON.stringify({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      name,
-      created: Date.now(),
-      elements,
-      files,
-    }),
-  );
-  if (JSON.stringify(snapshot).length > 40 * 1024 * 1024) {
+  const serialized = JSON.stringify({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    name,
+    created: Date.now(),
+    elements,
+    files,
+  });
+  if (serialized.length > 40 * 1024 * 1024) {
     throw new Error(
       "Доска слишком большая для снимка. Сохрани её через меню в файл.",
     );
   }
-  const next = [snapshot, ...(await snapshots(key))].slice(0, 12);
-  while (JSON.stringify(next).length > 100 * 1024 * 1024 && next.length > 1) {
-    next.pop();
-  }
-  await set(`history-${key}`, next, stores());
+  const snapshot: Snapshot = {
+    ...JSON.parse(serialized),
+    serializedLength: serialized.length,
+  };
+  await update<Snapshot[]>(
+    `history-${key}`,
+    (previous) => {
+      const next = [snapshot];
+      let total = serialized.length + 2;
+      for (const entry of (previous ?? []).slice(0, 11)) {
+        // Older snapshots gain a recorded size the first time they pass here.
+        const size = entry.serializedLength ?? JSON.stringify(entry).length;
+        total += size + 1;
+        if (total > 100 * 1024 * 1024) {
+          break;
+        }
+        next.push(
+          entry.serializedLength === undefined
+            ? { ...entry, serializedLength: size }
+            : entry,
+        );
+      }
+      return next;
+    },
+    stores(),
+  );
   return snapshot;
 };
 export type PrivateStep = {

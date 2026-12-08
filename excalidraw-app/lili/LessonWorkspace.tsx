@@ -108,6 +108,8 @@ export const LessonWorkspace = ({
   const [saveStatus, setSaveStatus] = useState<BoardSaveStatus>({
     state: "connecting",
   });
+  const latestSaveStatus = useRef(saveStatus.state);
+  latestSaveStatus.current = saveStatus.state;
   const [savingNow, setSavingNow] = useState(false);
   const [contentRequested, setContentRequested] = useState("");
   const [requestTick, setRequestTick] = useState(0);
@@ -143,9 +145,6 @@ export const LessonWorkspace = ({
   const roomHash = doc?.defaultView?.location.hash || "";
   const generation = useRef(0);
   const changed = useRef(0);
-  const saved = useRef(-1);
-  const lastAuto = useRef(0);
-  const autoBusy = useRef(false);
   const live = useRef(true);
   const key = doc ? workspaceKey(doc.defaultView!) : "local";
   const frames = lessonFrames(elements);
@@ -416,6 +415,9 @@ export const LessonWorkspace = ({
     setActiveLesson("");
     setPlanReady(false);
     const storageKey = workspaceKey(win);
+    let lastSnapshot = 0;
+    let lastSnapshotVersion = -1;
+    let snapshotInProgress = false;
     let selectedSimple = false;
     try {
       selectedSimple =
@@ -487,33 +489,47 @@ export const LessonWorkspace = ({
     void refresh();
     const refreshTimer = win.setInterval(refresh, 5000);
     const timer = win.setInterval(async () => {
+      const appState = api.getAppState();
+      const version = changed.current;
+      const needsRecovery =
+        !!current &&
+        (latestSaveStatus.current === "offline" ||
+          latestSaveStatus.current === "error");
+      const interval = needsRecovery ? 20000 : 180000;
       if (
-        api.getAppState().isLoading ||
+        appState.isLoading ||
+        appState.newElement ||
+        appState.editingTextElement ||
         !api.getSceneElements().length ||
-        changed.current === saved.current ||
-        autoBusy.current ||
-        Date.now() - lastAuto.current < 180000
+        version === lastSnapshotVersion ||
+        snapshotInProgress ||
+        Date.now() - lastSnapshot < interval
       ) {
         return;
       }
-      autoBusy.current = true;
+      snapshotInProgress = true;
+      lastSnapshot = Date.now();
       try {
-        await takeSnapshot(storageKey, api, "Автоснимок");
-        saved.current = changed.current;
-        lastAuto.current = Date.now();
-        if (live.current) {
-          setHistory(await snapshots(storageKey));
+        await takeSnapshot(
+          storageKey,
+          api,
+          needsRecovery ? "Резервная копия при сбое связи" : "Автоснимок",
+        );
+        lastSnapshotVersion = version;
+        const next = await snapshots(storageKey);
+        if (live.current && generation.current === ownGeneration) {
+          setHistory(next);
         }
       } catch {
-        if (live.current) {
+        if (live.current && generation.current === ownGeneration) {
           setMessage(
             "Автоснимок не сохранился. Сохрани доску в файл через меню.",
           );
         }
       } finally {
-        autoBusy.current = false;
+        snapshotInProgress = false;
       }
-    }, 30000);
+    }, 10000);
     return () => {
       generation.current = ownGeneration + 1;
       unsubscribe();
