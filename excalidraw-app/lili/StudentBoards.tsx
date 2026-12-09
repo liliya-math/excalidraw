@@ -48,7 +48,6 @@ const copy = async (value: string) => {
 
 const openBoard = (link: string) => {
   window.location.assign(link);
-  window.location.reload();
 };
 
 /** finds the saved board for a student, or creates a new one.
