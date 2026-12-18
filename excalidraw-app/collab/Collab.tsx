@@ -55,6 +55,7 @@ import type { Mutable, ValueOf } from "@excalidraw/common/utility-types";
 import { workspaceHeaders } from "../lili/workspace";
 import { receiveClientProtection } from "../lili/client-protection";
 import { boardSaveStatus } from "../lili/save-status";
+import { copyRecoveryElement, planRecovery, RecoveryJournal } from "../lili/recovery-journal";
 
 import { appJotaiStore, atom } from "../app-jotai";
 import {
@@ -125,6 +126,8 @@ type CollabInstance = InstanceType<typeof Collab>;
 export interface CollabAPI {
   getSaveStatus?: () => BoardSaveStatus;
   saveNow?: () => Promise<void>;
+  getRecoveryStatus?: () => { available: number; failed: boolean };
+  recoverDraft?: () => Promise<{ restored: number; conflicts: number; present: number }>;
   getSocketId: () => string | undefined;
   refreshWorkspaceAccess: () => void;
   sendLessonSignal: (signal: Omit<LessonSignal, "from">) => Promise<void>;
@@ -166,6 +169,92 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private saveFailed = false;
   private mediaSaveFailed = false;
   private lastSavedAt = 0;
+  private recovery: RecoveryJournal<OrderedExcalidrawElement> | null = null;
+  private recoveryStorageUnavailable = false;
+  private flushRecovery = () => {
+    this.recovery?.flush();
+  };
+  private scheduleRecovery = throttle(this.flushRecovery, 200, { leading: true });
+  private flushRecoveryFromCanvas = () => {
+    if (this.recovery) {
+      this.recordRecovery(this.excalidrawAPI.getSceneElementsIncludingDeleted());
+      this.flushRecovery();
+    }
+  };
+  private recoveryOnHidden = () => {
+    if (document.hidden) this.flushRecoveryFromCanvas();
+  };
+  private recordRecovery = (elements: readonly OrderedExcalidrawElement[]) => {
+    if (!this.recovery || !this.portal.socketInitialized) return;
+    const state = this.excalidrawAPI.getAppState();
+    if (state.isLoading || state.selectedElementsAreBeingDragged ||
+        state.isResizing || state.isRotating) return;
+    const transient = new Set(
+      [state.newElement?.id, state.editingTextElement?.id, state.resizingElement?.id]
+        .filter((id): id is string => !!id),
+    );
+    this.recovery.record(elements, transient);
+    this.scheduleRecovery();
+  };
+  getRecoveryStatus = () => {
+    try {
+      const entries = this.recovery?.previous() || [];
+      const current = this.excalidrawAPI.getSceneElementsIncludingDeleted();
+      const p = entries.length ? planRecovery(entries, current) : { recovered: [], conflicts: 0 };
+      return {
+        available: p.recovered.length + p.conflicts,
+        failed: this.recoveryStorageUnavailable || !!this.recovery?.failed,
+      };
+    } catch {
+      return { available: 0, failed: true };
+    }
+  };
+  recoverDraft = async () => {
+    const { roomId, roomKey, socket } = this.portal;
+    const journal = this.recovery;
+    if (!roomId || !roomKey || !socket?.connected || !this.portal.socketInitialized || !journal) {
+      throw new Error("Сначала дождись подключения к комнате.");
+    }
+    const before = this.excalidrawAPI.getAppState();
+    if (before.isLoading || before.newElement || before.editingTextElement ||
+        before.selectedElementsAreBeingDragged || before.isResizing || before.isRotating) {
+      throw new Error("Сначала закончи текущее изменение на доске.");
+    }
+    // A fresh server read is required before merge. Do not mark the scene
+    // saved or mutate the server's acknowledgement cache during this check.
+    const remote = await loadFromFirebase(roomId, roomKey, null);
+    if (this.portal.socket !== socket || journal !== this.recovery) {
+      throw new Error("Комната изменилась. Восстановление отменено.");
+    }
+    const appState = this.excalidrawAPI.getAppState();
+    if (appState.isLoading || appState.newElement || appState.editingTextElement ||
+        appState.selectedElementsAreBeingDragged || appState.isResizing || appState.isRotating) {
+      throw new Error("Доска изменилась во время проверки. Попробуй ещё раз.");
+    }
+    const live = this.excalidrawAPI.getSceneElementsIncludingDeleted();
+    // Require the journal entry to be safe against the latest server scene,
+    // and separately against the live canvas when that element exists locally.
+    const entries = journal.previous();
+    const authoritative = (remote || []) as readonly OrderedExcalidrawElement[];
+    const cloud = planRecovery(entries, authoritative);
+    const allowed = new Set(cloud.recovered.map((e) => e.id));
+    const livePlan = planRecovery(entries.filter((e) => allowed.has(e.element.id)), live);
+    if (livePlan.recovered.length) {
+      const restored = restoreElements(livePlan.recovered.map(copyRecoveryElement), live);
+      const reconciled = reconcileElements(
+        live,
+        toBrandedType<readonly RemoteExcalidrawElement[]>(restored),
+        appState,
+      );
+      this.excalidrawAPI.updateScene({ elements: reconciled, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+    }
+    return {
+      restored: livePlan.recovered.length,
+      conflicts: cloud.conflicts + livePlan.conflicts,
+      present: cloud.present + livePlan.present,
+    };
+  };
+
   getSaveStatus = (): BoardSaveStatus =>
     boardSaveStatus({
       collaborating: this.isCollaborating(),
@@ -287,6 +376,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   componentDidMount() {
     window.addEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
+    window.addEventListener("pagehide", this.flushRecoveryFromCanvas);
+    document.addEventListener("visibilitychange", this.recoveryOnHidden);
     window.addEventListener("online", this.onOfflineStatusToggle);
     window.addEventListener("offline", this.onOfflineStatusToggle);
     window.addEventListener(EVENT.UNLOAD, this.onUnload);
@@ -313,6 +404,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       getSocketId: this.getSocketId,
       getSaveStatus: this.getSaveStatus,
       saveNow: this.saveNow,
+      getRecoveryStatus: this.getRecoveryStatus,
+      recoverDraft: this.recoverDraft,
       refreshWorkspaceAccess: this.refreshWorkspaceAccess,
       sendLessonSignal: this.sendLessonSignal,
       subscribeLessonSignal: this.subscribeLessonSignal,
@@ -349,7 +442,11 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   componentWillUnmount() {
     window.removeEventListener("online", this.onOfflineStatusToggle);
     window.removeEventListener("offline", this.onOfflineStatusToggle);
+    this.flushRecovery();
+    this.scheduleRecovery.cancel();
     window.removeEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
+    window.removeEventListener("pagehide", this.flushRecoveryFromCanvas);
+    document.removeEventListener("visibilitychange", this.recoveryOnHidden);
     window.removeEventListener(EVENT.UNLOAD, this.onUnload);
     window.removeEventListener(EVENT.POINTER_MOVE, this.onPointerMove);
     window.removeEventListener(
@@ -378,6 +475,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private beforeUnload = withBatchedUpdates((event: BeforeUnloadEvent) => {
+    this.flushRecoveryFromCanvas();
     const syncableElements = getSyncableElements(
       this.getSceneElementsIncludingDeleted(),
     );
@@ -406,6 +504,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   ) => {
     syncableElements = cloneJSON(syncableElements);
     const savingRoom = this.portal.roomId;
+    const savingJournal = this.recovery;
     this.pendingSaves++;
     try {
       const result = await saveToFirebase(
@@ -418,6 +517,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         this.saveFailed = false;
         if (result) {
           this.lastSavedAt = Date.now();
+          if (savingJournal && this.recovery === savingJournal) {
+            savingJournal.acknowledge(result.remoteElements || syncableElements);
+          }
         }
       }
       this.resetErrorIndicator();
@@ -510,6 +612,10 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private destroySocketClient = (opts?: { isUnload: boolean }) => {
+    this.flushRecovery();
+    this.scheduleRecovery.cancel();
+    this.recovery = null;
+    this.recoveryStorageUnavailable = false;
     this.lastBroadcastedOrReceivedSceneVersion = -1;
     this.portal.close();
     this.fileManager.reset();
@@ -614,6 +720,17 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     this.saveFailed = false;
     this.mediaSaveFailed = false;
     this.lastSavedAt = 0;
+    this.recoveryStorageUnavailable = false;
+    try {
+      this.recovery = new RecoveryJournal(
+        roomId,
+        window.localStorage,
+        globalThis.crypto?.randomUUID?.() || Date.now() + "-" + Math.random(),
+      );
+    } catch {
+      this.recovery = null;
+      this.recoveryStorageUnavailable = true;
+    }
     this.setIsCollaborating(true);
     LocalData.pauseSave("collaboration");
 
@@ -909,6 +1026,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       getSceneVersion(reconciledElements),
     );
 
+    // Mark inbound revisions before the synchronous updateScene/onChange cycle.
+    this.recovery?.observeRemote(reconciledElements);
     return reconciledElements;
   };
 
@@ -1089,6 +1208,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   syncElements = (elements: readonly OrderedExcalidrawElement[]) => {
+    this.recordRecovery(elements);
     this.broadcastElements(elements);
     this.queueSaveToFirebase();
   };

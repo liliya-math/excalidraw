@@ -744,6 +744,11 @@ class App extends React.Component<AppProps, AppState> {
     [scrollX: number, scrollY: number, zoom: AppState["zoom"]]
   >();
 
+  private activeFreeDrawPenPointerId: number | null = null;
+
+  private isTouchDuringPenStroke = (event: { pointerType: string }) =>
+    this.activeFreeDrawPenPointerId !== null && event.pointerType === "touch";
+
   missingPointerEventCleanupEmitter = new Emitter<
     [event: PointerEvent | null]
   >();
@@ -2699,6 +2704,9 @@ class App extends React.Component<AppProps, AppState> {
                             onPointerMove={this.handleCanvasPointerMove}
                             onPointerUp={this.handleCanvasPointerUp}
                             onPointerCancel={this.handleCanvasPointerCancel}
+                            onLostPointerCapture={
+                              this.handleCanvasLostPointerCapture
+                            }
                             onTouchMove={this.handleTouchMove}
                             onPointerDown={this.handleCanvasPointerDown}
                             onDoubleClick={this.handleCanvasDoubleClick}
@@ -3198,6 +3206,9 @@ class App extends React.Component<AppProps, AppState> {
   // Lifecycle
 
   private onBlur = withBatchedUpdates(() => {
+    if (this.activeFreeDrawPenPointerId !== null) {
+      this.maybeCleanupAfterMissingPointerUp(null);
+    }
     this.pan.setSpaceHeld(false);
     this.modifiers.reset();
     this.setState({
@@ -6811,6 +6822,10 @@ class App extends React.Component<AppProps, AppState> {
   private handleCanvasPointerMove = (
     event: React.PointerEvent<HTMLCanvasElement>,
   ) => {
+    // A palm contact must not enter the normal gesture or pointer lifecycle.
+    if (this.isTouchDuringPenStroke(event)) {
+      return;
+    }
     if (!this.isInteractionEnabled()) {
       if (this.isToolSupported(this.state.activeTool.type)) {
         // keep broadcasting the pointer (`props.onPointerUpdate`) between
@@ -7489,6 +7504,10 @@ class App extends React.Component<AppProps, AppState> {
   private handleCanvasPointerDown = (
     event: React.PointerEvent<HTMLElement>,
   ) => {
+    // A palm contact must not enter the normal gesture or pointer lifecycle.
+    if (this.isTouchDuringPenStroke(event)) {
+      return;
+    }
     if (
       !this.isInteractionEnabled() &&
       !this.isToolSupported(this.state.activeTool.type)
@@ -7888,17 +7907,46 @@ class App extends React.Component<AppProps, AppState> {
       );
     }
 
-    const onPointerMove =
-      this.onPointerMoveFromPointerDownHandler(pointerDownState);
+    const penStrokeId =
+      event.pointerType === "pen" &&
+      this.state.activeTool.type === "freedraw" &&
+      (this.state.penMode || !this.state.penDetected)
+        ? event.pointerId
+        : null;
+    this.activeFreeDrawPenPointerId = penStrokeId;
 
+    const handleMove = this.onPointerMoveFromPointerDownHandler(pointerDownState);
+    const handleUp = this.onPointerUpFromPointerDownHandler(pointerDownState);
+    const onPointerMove =
+      penStrokeId === null
+        ? handleMove
+        : Object.assign(
+            (move: PointerEvent) => {
+              if (move.pointerId === penStrokeId) {
+                handleMove(move);
+              }
+            },
+            { flush: handleMove.flush, cancel: handleMove.cancel },
+          );
     const onPointerUp =
-      this.onPointerUpFromPointerDownHandler(pointerDownState);
+      penStrokeId === null
+        ? handleUp
+        : (up: PointerEvent) => {
+            if (up.pointerId === penStrokeId) {
+              this.activeFreeDrawPenPointerId = null;
+              handleUp(up);
+            }
+          };
 
     const onKeyDown = this.onKeyDownFromPointerDownHandler(pointerDownState);
     const onKeyUp = this.onKeyUpFromPointerDownHandler(pointerDownState);
 
     this.missingPointerEventCleanupEmitter.once((_event) =>
-      onPointerUp(_event || event.nativeEvent),
+      handleUp(
+        _event && (penStrokeId === null || _event.pointerId === penStrokeId)
+          ? _event
+          : event.nativeEvent,
+      ),
     );
 
     if (!this.state.viewModeEnabled || this.isActiveToolPointerCapturing()) {
@@ -7922,13 +7970,30 @@ class App extends React.Component<AppProps, AppState> {
   private handleCanvasPointerCancel = (
     event: React.PointerEvent<HTMLCanvasElement>,
   ) => {
+    // A palm contact must not enter the normal gesture or pointer lifecycle.
+    if (this.isTouchDuringPenStroke(event)) {
+      return;
+    }
     this.removePointer(event);
     this.maybeCleanupAfterMissingPointerUp(event.nativeEvent);
+  };
+
+  private handleCanvasLostPointerCapture = (
+    event: React.PointerEvent<HTMLCanvasElement>,
+  ) => {
+    if (event.pointerId === this.activeFreeDrawPenPointerId) {
+      this.removePointer(event);
+      this.maybeCleanupAfterMissingPointerUp(event.nativeEvent);
+    }
   };
 
   private handleCanvasPointerUp = (
     event: React.PointerEvent<HTMLCanvasElement>,
   ) => {
+    // A palm contact must not enter the normal gesture or pointer lifecycle.
+    if (this.isTouchDuringPenStroke(event)) {
+      return;
+    }
     if (!this.isInteractionEnabled()) {
       if (this.isLinksEnabled() || this.isEmbedsEnabled()) {
         this.handleInteractiveContentPointerUp(event);
@@ -8018,6 +8083,7 @@ class App extends React.Component<AppProps, AppState> {
     this.pan.end();
     lastPointerUp?.();
     this.missingPointerEventCleanupEmitter.trigger(event).clear();
+    this.activeFreeDrawPenPointerId = null;
   };
 
   private updateGestureOnPointerDown(

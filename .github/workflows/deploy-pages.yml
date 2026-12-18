@@ -28,13 +28,31 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile --network-timeout 600000
 
+      - name: Check board recovery and save confirmation
+        run: node --experimental-transform-types --test excalidraw-app/lili/*.node-test.cjs lili-server/*.node-test.cjs
+
       - name: Build
         working-directory: excalidraw-app
         env:
+          VITE_APP_GIT_SHA: ${{ github.sha }}
           VITE_APP_DISABLE_SENTRY: "true"
           NODE_OPTIONS: --max-old-space-size=6144
           VITE_APP_WS_SERVER_URL: https://room.lilimath.ru
         run: npx vite build --base=/${{ github.event.repository.name }}/
+
+      - name: Verify the board will not register a service worker
+        shell: bash
+        run: |
+          cd excalidraw-app/build
+          if grep -Eq 'registerSW\.js|vite-plugin-pwa:register-sw' index.html; then
+            echo "Unexpected service worker registration in HTML" >&2
+            exit 1
+          fi
+          cmp sw.js service-worker.js
+          if grep -Eq '(skipWaiting|clients\.claim|\.navigate)\(' sw.js; then
+            echo "Retirement worker must leave active tabs alone" >&2
+            exit 1
+          fi
 
       - uses: actions/upload-pages-artifact@v3
         with:

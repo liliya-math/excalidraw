@@ -21,6 +21,7 @@ import type {
   DataURL,
 } from "@excalidraw/excalidraw/types";
 
+import { copySceneAck, matchesSceneAck } from "../lili/scene-ack";
 import { workspaceHeaders } from "../lili/workspace";
 
 import { getSyncableElements } from ".";
@@ -48,7 +49,7 @@ const encryptElements = async (
 };
 
 class FirebaseSceneVersionCache {
-  private static cache = new WeakMap<Socket, number>();
+  private static cache = new WeakMap<Socket, ReturnType<typeof copySceneAck>>();
   static get = (socket: Socket) => {
     return FirebaseSceneVersionCache.cache.get(socket);
   };
@@ -56,7 +57,7 @@ class FirebaseSceneVersionCache {
     socket: Socket,
     elements: readonly SyncableExcalidrawElement[],
   ) => {
-    FirebaseSceneVersionCache.cache.set(socket, getSceneVersion(elements));
+    FirebaseSceneVersionCache.cache.set(socket, copySceneAck(elements));
   };
 }
 
@@ -65,9 +66,10 @@ export const isSavedToFirebase = (
   elements: readonly ExcalidrawElement[],
 ): boolean => {
   if (portal.socket && portal.roomId && portal.roomKey) {
-    const sceneVersion = getSceneVersion(elements);
-
-    return FirebaseSceneVersionCache.get(portal.socket) === sceneVersion;
+    return matchesSceneAck(
+      FirebaseSceneVersionCache.get(portal.socket),
+      elements,
+    );
   }
   // if no room exists, consider the room saved so that we don't unnecessarily
   // prevent unload (there's nothing we could do at that point anyway)

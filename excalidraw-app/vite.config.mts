@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import path from "path";
 
 import { defineConfig, loadEnv } from "vite";
@@ -13,6 +14,8 @@ import { woff2BrowserPlugin } from "../scripts/woff2/woff2-vite-plugins";
 export default defineConfig(({ mode }) => {
   // To load .env variables
   const envVars = loadEnv(mode, `../`);
+  const retireBoardWorkers =
+    envVars.VITE_APP_WS_SERVER_URL === "https://room.lilimath.ru";
   // Optional tools are cached on first use, without competing with startup.
   const startupScripts = new Set<string>();
   // https://vitejs.dev/config/
@@ -175,7 +178,21 @@ export default defineConfig(({ mode }) => {
       }),
       svgrPlugin(),
       ViteEjsPlugin(),
-      VitePWA({
+      retireBoardWorkers && {
+        name: "lili-board-sw-retirement",
+        apply: "build",
+        generateBundle() {
+          this.emitFile({
+            type: "asset",
+            fileName: "sw.js",
+            source: readFileSync(
+              new URL("../public/service-worker.js", import.meta.url),
+              "utf8",
+            ),
+          });
+        },
+      },
+      !retireBoardWorkers && VitePWA({
         // Let the new release activate after the open board tabs close.
         registerType: "prompt",
         devOptions: {

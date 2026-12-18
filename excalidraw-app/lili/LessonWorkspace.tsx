@@ -130,6 +130,7 @@ export const LessonWorkspace = ({
   const [name, setName] = useState("");
   const [active, setActive] = useState("");
   const [history, setHistory] = useState<Snapshot[]>([]);
+  const [recovery, setRecovery] = useState({ available: 0, failed: false });
   const [plan, setPlan] = useState<PrivatePlan>({ notes: "", steps: [] });
   const [planReady, setPlanReady] = useState(false);
   const [stepTitle, setStepTitle] = useState("");
@@ -265,6 +266,11 @@ export const LessonWorkspace = ({
     }
     const win = doc.defaultView!;
     const refreshStatus = () => {
+      const journal = collab?.getRecoveryStatus?.() || { available: 0, failed: false };
+      setRecovery((previous) =>
+        previous.available === journal.available && previous.failed === journal.failed
+          ? previous : journal,
+      );
       const next = collab?.getSaveStatus?.() || {
         state: room ? ("connecting" as const) : ("local" as const),
       };
@@ -888,6 +894,9 @@ export const LessonWorkspace = ({
         <button disabled={savingNow} onClick={() => void saveNow()}>
           {savingNow ? "Сохраняю…" : "Сохранить сейчас"}
         </button>
+        {canTeach && recovery.available > 0 && panel !== "history" && (
+          <button onClick={() => open("history")}>Открыть черновик</button>
+        )}
 
         <button onClick={() => open("lessons")}>Уроки</button>
         <button onClick={follow} aria-pressed={!!following}>
@@ -1259,6 +1268,32 @@ export const LessonWorkspace = ({
           {panel === "history" && (
             <section>
               <h3>Снимки доски</h3>
+              {recovery.failed && (
+                <p className="hint" role="status">
+                  Локальная страховочная копия не обновляется. Сохрани доску в файл,
+                  прежде чем закрывать страницу.
+                </p>
+              )}
+              {canTeach && recovery.available > 0 && collab?.recoverDraft && (
+                <>
+                  <p className="hint">
+                    На этом устройстве есть черновик предыдущей вкладки.
+                    Можно добавить копии новых штрихов, отдельного текста и фигур без вложений
+                    и ссылок. Существующие элементы не меняются: прежние правки и удаления
+                    остаются в черновике.
+                  </p>
+                  <button disabled={busy} onClick={() => void act(async () => {
+                    if (!doc?.defaultView?.confirm("Добавить копии новых записей из локального черновика?")) return;
+                    const result = await collab.recoverDraft!();
+                    setMessage(
+                      "Восстановлено: " + result.restored +
+                      ". Уже на доске: " + result.present +
+                      ". Оставлено в черновике: " + result.conflicts + ".",
+                    );
+                  })}>Восстановить локальный черновик</button>
+                </>
+              )}
+
               {canTeach && history[0] && (
                 <button
                   disabled={busy}
